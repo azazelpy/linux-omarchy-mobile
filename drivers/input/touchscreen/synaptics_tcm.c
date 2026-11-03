@@ -60,6 +60,8 @@
 #define TCM_READ_RETRIES		10
 
 /* Commands */
+#define TCM_CMD_DISABLE_REPORT		0x06
+#define TCM_REPORT_OFFLOAD		0xc3
 #define TCM_CMD_RUN_APP_FW		0x14
 #define TCM_CMD_GET_APP_INFO		0x20
 #define TCM_CMD_GET_TOUCH_REPORT_CONFIG	0x25
@@ -489,6 +491,14 @@ static int tcm_read_message(struct tcm_ts *ts)
 
 	code = hdr[1];
 	len = get_unaligned_le16(&hdr[2]);
+	/*
+	 * A "continued read" header here means this read landed in the middle
+	 * of a message whose payload was not taken (the stream of 0xc3 frames
+	 * does this now and then). Its length field is payload data, so
+	 * reading that many bytes would stall everything: drop it and resync.
+	 */
+	if (code == TCM_STATUS_CONTINUED_READ)
+		goto out_unlock;
 	if (code == TCM_STATUS_IDLE)
 		goto out_unlock;
 
@@ -626,8 +636,39 @@ static int tcm_reset_and_identify(struct tcm_ts *ts)
 		if (try_wait_for_completion(&ts->identify_done))
 			dev_err(dev, "identify report read, but ATTN interrupt never fired\n");
 		else
-			dev_err(dev, "no identify report after reset\n");
-		return error;
+			dev_warn(dev, "no identify report after reset\n");
+
+		/*
+		 * On some units the reset line does not restart the controller
+		 * (it is already running its application firmware and streaming
+		 * reports), so no identify report ever follows. A controller that
+		 * answers GET_APP_INFO is alive: carry on in application mode.
+		 */
+		error = tcm_command(ts, TCM_CMD_GET_APP_INFO, NULL, 0,
+				    &ts->app, sizeof(ts->app));
+		if (error < 0) {
+			dev_err(dev, "no identify report and no answer to GET_APP_INFO\n");
+			return error;
+		}
+		dev_warn(dev, "controller already running, skipping the identify report\n");
+		memset(&ts->id, 0, sizeof(ts->id));
+		ts->id.mode = TCM_MODE_APP_FW;
+		ts->max_write_size = 0;
+		/* Message CRCs are off on this firmware; no identify to tell us */
+		ts->crc_known = true;
+		ts->has_crc = false;
+		/*
+		 * A controller left running streams a 144 byte data frame
+		 * (report 0xc3, Google's touch offload) at the display rate,
+		 * which this driver neither wants nor reads in step: ask it to
+		 * stop. Touch reports stay on.
+		 */
+		{
+			u8 code = TCM_REPORT_OFFLOAD;
+
+			tcm_command(ts, TCM_CMD_DISABLE_REPORT, &code, 1, NULL, 0);
+		}
+		return 0;
 	}
 
 	if (ts->id.mode != TCM_MODE_APP_FW) {
