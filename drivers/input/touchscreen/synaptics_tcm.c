@@ -60,6 +60,8 @@
 #define TCM_READ_RETRIES		10
 
 /* Commands */
+#define TCM_CMD_IDENTIFY		0x02
+#define TCM_CMD_DISABLE_REPORT		0x06
 #define TCM_CMD_RUN_APP_FW		0x14
 #define TCM_CMD_GET_APP_INFO		0x20
 #define TCM_CMD_GET_TOUCH_REPORT_CONFIG	0x25
@@ -72,6 +74,7 @@
 /* Report codes */
 #define TCM_REPORT_IDENTIFY		0x10
 #define TCM_REPORT_TOUCH		0x11
+#define TCM_REPORT_HEAT_MAP		0xc3
 
 /* Firmware modes in the identify report */
 #define TCM_MODE_APP_FW			0x01
@@ -489,6 +492,17 @@ static int tcm_read_message(struct tcm_ts *ts)
 
 	code = hdr[1];
 	len = get_unaligned_le16(&hdr[2]);
+	/*
+	 * A "continued read" header here means this read landed in the middle
+	 * of a message whose payload was not taken (the stream of 0xc3 frames
+	 * does this now and then). Its length field is payload data, so
+	 * reading that many bytes would stall everything: drop it and resync.
+	 */
+	if (code == TCM_STATUS_CONTINUED_READ) {
+		dev_warn_ratelimited(&ts->spi->dev,
+				     "Out-of-sync continued read\n");
+		goto out_unlock;
+	}
 	if (code == TCM_STATUS_IDLE)
 		goto out_unlock;
 
@@ -507,6 +521,12 @@ static int tcm_read_message(struct tcm_ts *ts)
 		} else if (code == TCM_REPORT_IDENTIFY) {
 			dev_dbg(&ts->spi->dev, "identify report\n");
 			tcm_handle_identify(ts, ts->rx + 2, len);
+			/* It is also the answer to an IDENTIFY command */
+			if (ts->cmd == TCM_CMD_IDENTIFY) {
+				ts->resp_code = TCM_STATUS_OK;
+				ts->resp_len = 0;
+				complete(&ts->cmd_done);
+			}
 		}
 		return 0;
 	}
@@ -609,6 +629,7 @@ static int tcm_wait_identify(struct tcm_ts *ts)
 static int tcm_reset_and_identify(struct tcm_ts *ts)
 {
 	struct device *dev = &ts->spi->dev;
+	u8 report = TCM_REPORT_HEAT_MAP;
 	int error;
 
 	reinit_completion(&ts->identify_done);
@@ -623,11 +644,41 @@ static int tcm_reset_and_identify(struct tcm_ts *ts)
 		disable_irq(ts->spi->irq);
 		tcm_read_message(ts);
 		enable_irq(ts->spi->irq);
-		if (try_wait_for_completion(&ts->identify_done))
+		if (try_wait_for_completion(&ts->identify_done)) {
 			dev_err(dev, "identify report read, but ATTN interrupt never fired\n");
-		else
-			dev_err(dev, "no identify report after reset\n");
-		return error;
+			return error;
+		}
+
+		/*
+		 * On some units the reset line does not restart the controller:
+		 * it keeps running its application firmware and streaming
+		 * reports, so no identify report follows. Ask for it, as
+		 * Google's driver does (syna_tcm_v1_detect()).
+		 */
+		dev_warn(dev, "no identify report after reset, sending IDENTIFY\n");
+		reinit_completion(&ts->identify_done);
+		error = tcm_command(ts, TCM_CMD_IDENTIFY, NULL, 0, NULL, 0);
+		if (error < 0) {
+			dev_err(dev, "IDENTIFY failed: %d\n", error);
+			return error;
+		}
+		error = tcm_wait_identify(ts);
+		if (error) {
+			dev_err(dev, "no identify report after IDENTIFY\n");
+			return error;
+		}
+
+		/*
+		 * A controller left running streams heat map frames (report
+		 * 0xc3) at the display rate; this driver does not use them.
+		 * Ask it to stop, as Google's driver does at suspend. Touch
+		 * reports stay on.
+		 */
+		error = tcm_command(ts, TCM_CMD_DISABLE_REPORT, &report, 1,
+				    NULL, 0);
+		if (error < 0)
+			dev_warn(dev, "could not disable report %#04x: %d\n",
+				 report, error);
 	}
 
 	if (ts->id.mode != TCM_MODE_APP_FW) {
