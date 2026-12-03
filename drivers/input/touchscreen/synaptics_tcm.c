@@ -787,6 +787,8 @@ static int tcm_reset_and_identify(struct tcm_ts *ts)
 static int tcm_get_info(struct tcm_ts *ts)
 {
 	struct device *dev = &ts->spi->dev;
+	const int min_info = offsetof(struct tcm_app_info, max_objects) + 2;
+	bool was_known, was_crc;
 	unsigned int cfg_size;
 	int ret;
 
@@ -794,9 +796,41 @@ static int tcm_get_info(struct tcm_ts *ts)
 			  &ts->app, sizeof(ts->app));
 	if (ret < 0)
 		return ret;
-	if (ret < (int)(offsetof(struct tcm_app_info, max_objects) + 2)) {
-		dev_err(dev, "short application info (%d bytes)\n", ret);
-		return -EIO;
+	if (ret < min_info) {
+		/*
+		 * An answer with no application info looks like a command the
+		 * controller did not take, which is what a wrong CRC setting
+		 * does to every command. If an identify report settled it, the
+		 * setting is right and the controller is at fault. If not,
+		 * try the other setting once and keep it if that works.
+		 */
+		if (ts->crc_confirmed) {
+			dev_err(dev, "short application info (%d bytes)\n", ret);
+			return -EIO;
+		}
+
+		dev_warn(dev, "short application info (%d bytes), retrying with message CRC %s\n",
+			 ret, ts->has_crc ? "off" : "on");
+		mutex_lock(&ts->io_lock);
+		was_known = ts->crc_known;
+		was_crc = ts->has_crc;
+		ts->has_crc = !was_crc;
+		ts->crc_known = true;
+		mutex_unlock(&ts->io_lock);
+
+		ret = tcm_command(ts, TCM_CMD_GET_APP_INFO, NULL, 0,
+				  &ts->app, sizeof(ts->app));
+		if (ret < min_info) {
+			mutex_lock(&ts->io_lock);
+			ts->has_crc = was_crc;
+			ts->crc_known = was_known;
+			mutex_unlock(&ts->io_lock);
+			if (ret < 0)
+				dev_err(dev, "application info failed: %d\n", ret);
+			else
+				dev_err(dev, "short application info (%d bytes)\n", ret);
+			return ret < 0 ? ret : -EIO;
+		}
 	}
 
 	ts->max_x = le16_to_cpu(ts->app.max_x);
